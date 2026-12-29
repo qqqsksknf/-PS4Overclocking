@@ -11,7 +11,7 @@ jobs:
           gh repo clone "${{ github.repository }}" repo -- --depth 1
           sudo apt-get update && sudo apt-get install -y clang lld make unzip
           mkdir -p ~/ps4dev && cd ~/ps4dev
-          gh release download v0.5.3 -R OpenOrbis/OpenOrbis-PS4-Toolchain -p "*Linux*.zip" -O toolchain.zip
+          gh release download v0.5.3 -R OpenOrbis/OpenOrbis-PS4-Toolchain -p "*.zip" -O toolchain.zip
           unzip -q toolchain.zip -d OpenOrbis
           gh repo clone GoldHEN/GoldHEN_Plugins_SDK -- --depth 1
           cd GoldHEN_Plugins_SDK && make
