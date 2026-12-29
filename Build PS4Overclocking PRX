@@ -1,0 +1,27 @@
+name: Build PS4Overclocking PRX
+on: [push, workflow_dispatch]
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install Tools and SDKs
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          sudo apt-get update && sudo apt-get install -y clang lld make unzip
+          mkdir -p ~/ps4dev && cd ~/ps4dev
+          gh release download v0.5.3 -R OpenOrbis/OpenOrbis-PS4-Toolchain -p "*Linux*.zip" -O toolchain.zip
+          unzip -q toolchain.zip -d OpenOrbis
+          gh repo clone GoldHEN/GoldHEN_Plugins_SDK -- --depth 1
+          cd GoldHEN_Plugins_SDK && make
+      - name: Compile PRX
+        run: |
+          export OO_PS4_TOOLCHAIN=$(dirname $(find ~/ps4dev/OpenOrbis -name "link.x" | head -n 1))
+          export GOLDHEN_SDK=$HOME/ps4dev/GoldHEN_Plugins_SDK
+          make
+      - name: Upload PS4Overclocking.prx
+        uses: actions/upload-artifact@v4
+        with:
+          name: PS4Overclocking-PRX
+          path: PS4Overclocking.prx
