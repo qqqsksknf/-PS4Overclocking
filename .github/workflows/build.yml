@@ -1,28 +1,247 @@
-name: Build PS4Overclocking PRX
-on: [push, workflow_dispatch]
-jobs:
-  build:
-    runs-on: ubuntu-latest
-    steps:
-      - name: Clone Repo & Setup SDKs
-        env:
-          GH_TOKEN: ${{ github.token }}
-        run: |
-          gh repo clone "${{ github.repository }}" repo -- --depth 1
-          sudo apt-get update && sudo apt-get install -y clang lld make unzip
-          mkdir -p ~/ps4dev && cd ~/ps4dev
-          gh release download v0.5.3 -R OpenOrbis/OpenOrbis-PS4-Toolchain -p "*ubuntu*.zip" -O toolchain.zip
-          unzip -q toolchain.zip -d OpenOrbis
-          gh repo clone GoldHEN/GoldHEN_Plugins_SDK -- --depth 1
-          cd GoldHEN_Plugins_SDK && make
-      - name: Build PRX
-        run: |
-          export OO_PS4_TOOLCHAIN=$(dirname $(find ~/ps4dev/OpenOrbis -name "link.x" | head -n 1))
-          export GOLDHEN_SDK=$HOME/ps4dev/GoldHEN_Plugins_SDK
-          cd repo && make
-      - name: Upload Artifact
-        uses: actions/upload-artifact@v4
-        with:
-          name: PS4Overclocking-prx
-          path: repo/PS4Overclocking.prx
+#include <stdio.h>
+#include <string.h>
+#include "plugin.h"
+#include "kmsr.h"
 
+/* system imports, declared here to avoid header differences */
+int sceKernelOpen(const char *path, int flags, uint16_t mode);
+long sceKernelRead(int fd, void *buf, unsigned long n);
+long sceKernelWrite(int fd, const void *buf, unsigned long n);
+int sceKernelClose(int fd);
+int sceKernelFsync(int fd);
+int sceKernelUsleep(unsigned int us);
+int sceKernelGetCpuTemperature(uint32_t *celsius);
+uint64_t sceKernelGetCpuFrequency(void);
+int ioctl(int fd, unsigned long cmd, ...);
+int scePthreadCreate(void **t, const void *attr, void *(*fn)(void *), void *arg, const char *name);
+int scePthreadJoin(void *t, void **ret);
+int sceUserServiceGetInitialUser(int *user);
+int scePadGetHandle(int user, int type, int index);
+int scePadReadState(int handle, void *data);
+int sceSysUtilSendSystemNotificationWithText(int type, const char *msg);
+
+PUBLIC const char *g_pluginName = "PS4Overclocking";
+PUBLIC const char *g_pluginDesc = "CPU clock control with thermal watchdog";
+PUBLIC const char *g_pluginAuth = "homebrew";
+PUBLIC uint32_t g_pluginVersion = 0x00000100;
+
+/* FreeBSD open flags */
+#define F_RD 0x0000
+#define F_WR 0x0001
+#define F_CREAT 0x0200
+#define F_TRUNC 0x0400
+#define F_EXCL 0x0800
+
+static Config cfg = {1, 2100, 60, 72};
+static int unsafe_unlock;
+static volatile int stop;
+static void *thread;
+static int stock, max, want, applied, temp, tripped, warned;
+static uint64_t stock_raw;
+
+static int clamp(int v, int lo, int hi) { return v < lo ? lo : v > hi ? hi : v; }
+static void notify(const char *m) { sceSysUtilSendSystemNotificationWithText(222, m); }
+
+static void notify_mhz(const char *what, int mhz) {
+    char b[128];
+    snprintf(b, sizeof b, "PS4 Overclocking: %s %d MHz (HW %d)", what, mhz, kernel_hw_mhz());
+    notify(b);
+}
+
+static long read_file(const char *path, char *buf, unsigned long size) {
+    int fd = sceKernelOpen(path, F_RD, 0);
+    if (fd < 0) return -1;
+    long n = sceKernelRead(fd, buf, size - 1);
+    sceKernelClose(fd);
+    buf[n > 0 ? n : 0] = 0;
+    return n;
+}
+
+static bool write_file(const char *path, int flags, const char *text) {
+    int fd = sceKernelOpen(path, F_WR | F_CREAT | flags, 0666);
+    if (fd < 0) return false;
+    bool ok = sceKernelWrite(fd, text, strlen(text)) == (long)strlen(text);
+    sceKernelFsync(fd);
+    sceKernelClose(fd);
+    return ok;
+}
+
+static void load_config(void) {
+    char buf[1024];
+    if (read_file(INI_PATH, buf, sizeof buf) < 0) {
+        write_file(INI_PATH, F_EXCL,     /* never overwrites an existing file */
+            "enabled=1\ntarget_mhz=2100\nfan_target_temp=60\ntrip_temp=72\nunsafe_unlock=0\n");
+        return;
+    }
+    for (char *line = buf; line; ) {
+        char *next = strchr(line, '\n'), key[32];
+        int v;
+        if (next) *next++ = 0;
+        if (sscanf(line, " %31[a-z_] = %d", key, &v) == 2) {
+            if (!strcmp(key, "enabled")) cfg.enabled = v;
+            else if (!strcmp(key, "target_mhz")) cfg.target_mhz = v;
+            else if (!strcmp(key, "fan_target_temp")) cfg.fan_target_temp = v;
+            else if (!strcmp(key, "trip_temp")) cfg.trip_temp = v;
+            else if (!strcmp(key, "unsafe_unlock")) unsafe_unlock = v == 1;
+        }
+        line = next;
+    }
+    cfg.fan_target_temp = clamp(cfg.fan_target_temp, 55, 60);
+    cfg.trip_temp = clamp(cfg.trip_temp, 66, 72);
+}
+
+static bool fan_set(int celsius) {
+    uint8_t data[28] = {0};
+    int fd = sceKernelOpen("/dev/icc_fan", F_RD, 0);
+    if (fd < 0) return false;
+    data[5] = (uint8_t)clamp(celsius, FAN_PANIC, FAN_DEFAULT);
+    int rc = ioctl(fd, 0xC01C8F07UL, data);
+    sceKernelClose(fd);
+    return rc == 0;
+}
+
+static void revert(void) {
+    if (applied <= stock) return;
+    if (kernel_restore()) {             /* applied stays high: retried later */
+        fan_set(FAN_PANIC);
+        notify("PS4 Overclocking: RIPRISTINO FALLITO, spegnere la console");
+        return;
+    }
+    applied = stock;
+    fan_set(tripped ? FAN_PANIC : FAN_DEFAULT);
+}
+
+static void apply(void) {
+    char b[64];
+    uint64_t written = (stock_raw & ~0x1FFULL) | (uint64_t)(want / 100 - 16);
+    snprintf(b, sizeof b, "%llx %llx\n",
+             (unsigned long long)stock_raw, (unsigned long long)written);
+    /* save before writing, so a later game can undo it */
+    if (!write_file(STATE_PATH, F_TRUNC, b) || !fan_set(cfg.fan_target_temp)) {
+        notify("PS4 Overclocking: file di stato o ventola non accessibile");
+        want = applied;
+        return;
+    }
+    applied = want;                     /* assume written until proven otherwise */
+    if (kernel_apply_frequency((uint32_t)want)) {
+        notify("PS4 Overclocking: scrittura CPU fallita");
+        want = stock;
+        revert();
+        return;
+    }
+    if (!warned) {
+        notify("PS4 Overclocking: Ventola forzata a 60°C (modalita aereo) per protezione termica");
+        warned = 1;
+    }
+    notify_mhz("frequenza", applied);
+}
+
+static void thermal(void) {
+    uint32_t t = 0;
+    bool ok = sceKernelGetCpuTemperature(&t) == 0 && t > 0 && t < 120;
+    temp = ok ? (int)t : -1;
+    if ((!ok || temp >= cfg.trip_temp) && !tripped && (applied > stock || want > stock)) {
+        tripped = 1;
+        want = stock;
+        revert();
+        fan_set(FAN_PANIC);
+        notify("PS4 Overclocking - Avviso prestazioni: Ripristinata frequenza CPU "
+               "di base per evitare il surriscaldamento");
+    } else if (tripped && ok && temp < TEMP_CLEAR && applied == stock) {
+        tripped = 0;
+        fan_set(FAN_DEFAULT);
+    }
+    if (tripped) revert();
+    else if (want == stock) revert();
+    else if (want != applied && ok && temp < cfg.trip_temp - 6) apply();
+}
+
+static void hotkeys(uint32_t pressed) {
+    if (pressed == BTN_TRIANGLE) {
+        want = stock;
+        revert();
+        notify_mhz("stock", applied);
+    } else if (pressed == BTN_UP && !tripped) {
+        want = clamp(want + 100, stock, max);
+        notify_mhz("richiesta", want);
+    } else if (pressed == BTN_DOWN) {
+        want = clamp(want - 100, stock, max);
+        notify_mhz("richiesta", want);
+    }
+}
+
+static bool setup(void) {
+    char b[128];
+    unsigned long long s = 0, w = 0;
+    if (read_file(STATE_PATH, b, sizeof b) > 0 && sscanf(b, "%llx %llx", &s, &w) != 2)
+        s = w = 0;
+    int rc = kernel_probe(s, w, &stock_raw);
+    int mhz = rc ? 0 : msr_mhz(stock_raw);
+    int boot = (int)(sceKernelGetCpuFrequency() / 1000000ULL);
+    if (rc || mhz < 1500 || mhz > 2200 || mhz - boot > 60 || boot - mhz > 60) {
+        snprintf(b, sizeof b, "PS4 Overclocking disattivato (rc=%d core=0x%02x P0=%d)",
+                 rc, kernel_mask(), mhz);
+        notify(b);
+        return false;
+    }
+    stock = applied = mhz;
+    if (mhz > 1900) max = unsafe_unlock ? 2500 : 2400;    /* Pro */
+    else max = unsafe_unlock ? 2100 : 1900;               /* Fat/Slim */
+    want = clamp(cfg.target_mhz / 100 * 100, stock, max);
+    return true;
+}
+
+static void *watchdog(void *arg) {
+    (void)arg;
+    for (int i = 0; i < 100 && !stop; i++) sceKernelUsleep(100000); /* game boot */
+    if (stop || !setup()) return NULL;
+
+    int user = -1, pad = -1;
+    uint32_t prev = 0;
+    for (unsigned tick = 0; !stop; tick++) {
+        if (tick % 10 == 0) {                   /* every 500 ms */
+            thermal();
+            if (pad < 0 && sceUserServiceGetInitialUser(&user) == 0)
+                pad = scePadGetHandle(user, 0, 0);
+        }
+        uint8_t data[256] = {0};                /* buttons are the first field */
+        if (pad >= 0 && scePadReadState(pad, data) == 0) {
+            uint32_t btn, combo = 0;
+            memcpy(&btn, data, sizeof btn);
+            if ((btn & (BTN_L1 | BTN_R1)) == (BTN_L1 | BTN_R1))
+                combo = btn & (BTN_UP | BTN_DOWN | BTN_TRIANGLE);
+            if (combo && combo != prev) hotkeys(combo);
+            prev = combo;
+        }
+        sceKernelUsleep(50000);
+    }
+    revert();
+    return NULL;
+}
+
+int32_t PUBLIC plugin_load(int32_t argc, const char *argv[]) {
+    (void)argc; (void)argv;
+    load_config();
+    if (!cfg.enabled) return 0;
+    stop = 0;
+    return scePthreadCreate(&thread, NULL, watchdog, NULL, "ps4oc") ? -1 : 0;
+}
+
+int32_t PUBLIC plugin_unload(int32_t argc, const char *argv[]) {
+    (void)argc; (void)argv;
+    stop = 1;
+    if (thread) scePthreadJoin(thread, NULL);
+    thread = NULL;
+    return 0;
+}
+
+/* required by the SDK start-up file (crtprx.o) */
+int PUBLIC module_start(size_t args, const void *argp) {
+    (void)args; (void)argp;
+    return 0;
+}
+
+int PUBLIC module_stop(size_t args, const void *argp) {
+    (void)args; (void)argp;
+    return plugin_unload(0, NULL);
+}
